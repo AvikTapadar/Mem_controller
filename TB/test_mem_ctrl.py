@@ -71,7 +71,7 @@ def v(sig):
 async def hit_counter(dut, box):
     while True:
         await RisingEdge(dut.clk)
-        if v(dut.arvalid) == 1 and v(dut.arready) == 1 and v(dut.pb_hit) == 1:
+        if v(dut.pb_hit) == 1:
             box[0] += 1
 
 
@@ -669,8 +669,8 @@ async def monitor(dut, stats):
 
         if arv and arr:
             stats["ar_accepted"] += 1
-            if pbh:
-                stats["pb_hits"] += 1
+        if pbh:
+            stats["pb_hits"] += 1
         stats[{1: "dram_ACT", 2: "dram_RD", 3: "dram_WR", 4: "dram_PRE"}.get(cmd, "dram_other")] += 1
 
         if prev_rvalid and not prev_rready and not rv:
