@@ -1,7 +1,6 @@
 `timescale 1ns / 1ps
 import mem_ctrl_pkg::*;
 
-//MEM_CTRL_TOP_MODULE
 module top #(  
     parameter ROW_WIDTH = 14,
     parameter COL_WIDTH = 8
@@ -9,7 +8,6 @@ module top #(
     input logic clk,
     input logic rst_n,
 
-    //AXI Interface
     input logic [ADDR_WIDTH-1:0] awaddr,
     input logic awvalid,
     output logic awready,
@@ -28,55 +26,63 @@ module top #(
     output logic rvalid,
     input logic rready,
 
-    //DRAM interface
     output logic [2:0] o_dram_cmd,
     output logic [ROW_WIDTH-1:0] o_dram_addr,
     output logic [DATA_WIDTH-1:0] o_dram_wdata,
     input  logic [DATA_WIDTH-1:0] i_dram_rdata
 );
 
-    // AXI to Internal
     logic axi_rd_valid, axi_rd_ready;
     logic [ADDR_WIDTH-1:0] axi_rd_addr;
-    logic axi_wr_valid;
+    logic axi_wr_valid, axi_wr_ready;
     logic [ADDR_WIDTH-1:0] axi_wr_addr;
     logic [DATA_WIDTH-1:0] axi_wr_data;
 
-    // PB to Internal
     logic pb_hit;
     logic [DATA_WIDTH-1:0] pb_data;
     logic pb_fill_valid;
     logic [ADDR_WIDTH-1:0] pb_fill_addr;
 
-    //Stride to Arbiter 
     logic pref_req_valid, pref_req_ready;
     logic [ADDR_WIDTH-1:0] pref_req_addr;
 
-    // Arbiter to FSM
     logic fsm_req_valid, fsm_req_ready, fsm_req_is_write;
     logic [ADDR_WIDTH-1:0] fsm_req_addr;
     logic [DATA_WIDTH-1:0] fsm_req_data;
 
-    //FSM to internal 
     logic fsm_resp_valid;
     logic [DATA_WIDTH-1:0] fsm_resp_data;
 
-    // Arbiter Handshakes
     logic arb_rd_ready, arb_wr_ready;
 
-    // In-flight requests
     logic in_flight_is_pref;
     logic [ADDR_WIDTH-1:0] in_flight_addr;
 
-    // AXI response holding registers (valid stays high until ready)
     logic rd_busy, r_vld;
     logic [DATA_WIDTH-1:0] r_data;
     logic wr_busy, b_vld;
 
-    wire ar_fire = axi_rd_valid && axi_rd_ready;   // read accepted
-    wire wr_fire = axi_wr_valid && arb_wr_ready;   // write accepted
+    // Read pipeline: stage 1 = buffer lookup, stage 2 = hit response / arbiter
+    logic ar_pend;
+    logic [ADDR_WIDTH-1:0] ar_addr_q;
+    logic s2_valid, s2_hit;
+    logic [ADDR_WIDTH-1:0] s2_addr;
+    logic [DATA_WIDTH-1:0] s2_data;
 
-    //Module Instantiations
+    // Write staging register
+    logic wr_pend;
+    logic [ADDR_WIDTH-1:0] wr_addr_q;
+    logic [DATA_WIDTH-1:0] wr_data_q;
+
+    // Ready signals depend only on registers
+    assign axi_rd_ready = !rd_busy;
+    assign axi_wr_ready = !wr_busy;
+
+    wire ar_fire = axi_rd_valid && axi_rd_ready;
+    wire s2_done = s2_valid && (s2_hit || arb_rd_ready);
+    wire wr_fire = axi_wr_valid && axi_wr_ready;   // write accepted into staging reg
+    wire wr_go   = wr_pend && arb_wr_ready;        // write dispatched to the DRAM FSM
+
     AXI_lite_slave u_axi_slave (
         .aclk               (clk),
         .aresetn            (rst_n),
@@ -109,7 +115,7 @@ module top #(
         .o_write_req_addr   (axi_wr_addr),
         .o_write_req_data   (axi_wr_data),
         .o_write_req_strb   (), 
-        .i_write_req_ready  (arb_wr_ready),
+        .i_write_req_ready  (axi_wr_ready),
         .i_write_resp_valid (b_vld),
         .o_write_resp_ready ()
     );
@@ -117,8 +123,8 @@ module top #(
     stride_prefetcher u_stride_engine (
         .clk                (clk),
         .rst_n              (rst_n),
-        .addr_in            (axi_rd_addr),
-        .valid_in           (ar_fire), 
+        .addr_in            (s2_addr),
+        .valid_in           (s2_done), 
         .prefetch_addr_out  (pref_req_addr),
         .valid_out          (pref_req_valid),
         .prefetch_ready     (pref_req_ready)
@@ -127,15 +133,15 @@ module top #(
     prefetch_buffer u_pb (
         .clk                (clk),
         .rst_n              (rst_n),
-        .i_lookup_valid     (axi_rd_valid && !rd_busy),
-        .i_lookup_addr      (axi_rd_addr),
+        .i_lookup_valid     (ar_pend),
+        .i_lookup_addr      (ar_addr_q),
         .o_lookup_hit       (pb_hit),
         .o_lookup_data      (pb_data),
         .i_fill_valid       (pb_fill_valid),
         .i_fill_addr        (pb_fill_addr),
         .i_fill_data        (fsm_resp_data),
-        .i_inval_valid      (wr_fire),
-        .i_inval_addr       (axi_wr_addr)
+        .i_inval_valid      (wr_go),
+        .i_inval_addr       (wr_addr_q)
     );
 
     dram_fsm #(
@@ -164,15 +170,13 @@ module top #(
     ) u_arbiter (
         .clk                (clk),
         .rst_n              (rst_n),
-        // Only forward a demand read that missed the PB and has no read outstanding
-        .i_read_valid       (axi_rd_valid && !rd_busy && !pb_hit), 
-        .i_read_addr        (axi_rd_addr),
+        .i_read_valid       (s2_valid && !s2_hit), 
+        .i_read_addr        (s2_addr),
         .o_read_ready       (arb_rd_ready),
         
-        // Only forward a write if no write response is still outstanding
-        .i_write_valid      (axi_wr_valid && !wr_busy),
-        .i_write_addr       (axi_wr_addr),
-        .i_write_data       (axi_wr_data),
+        .i_write_valid      (wr_pend),
+        .i_write_addr       (wr_addr_q),
+        .i_write_data       (wr_data_q),
         .o_write_ready      (arb_wr_ready),
         
         .i_prefetch_valid   (pref_req_valid),
@@ -186,24 +190,67 @@ module top #(
         .o_fsm_data         (fsm_req_data)
     );
 
-    // Track if the outstanding DRAM read is a speculative prefetch
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             in_flight_is_pref <= 1'b0;
-            in_flight_addr <= '0;
+            in_flight_addr    <= '0;
         end else if (fsm_req_valid && fsm_req_ready && !fsm_req_is_write) begin
-            in_flight_is_pref <= pref_req_ready;   // only high when the prefetch branch was granted
-            in_flight_addr <= fsm_req_addr;
+            in_flight_is_pref <= pref_req_ready;
+            in_flight_addr    <= fsm_req_addr;
         end
     end
 
-    // Read request routing: one outstanding read at a time
-    assign axi_rd_ready = !rd_busy && (pb_hit ? 1'b1 : arb_rd_ready);
-
-    // Prefetch Buffer fill routing
-    wire pref_addr_written = wr_fire && (axi_wr_addr == in_flight_addr);
+    // Drop a prefetch fill if a demand write to the same address is dispatched in the same cycle
+    wire pref_addr_written = wr_go && (wr_addr_q == in_flight_addr);
     assign pb_fill_valid = fsm_resp_valid && in_flight_is_pref && !pref_addr_written;
     assign pb_fill_addr  = in_flight_addr;
+
+    // Read pipeline registers
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ar_pend   <= 1'b0;
+            ar_addr_q <= '0;
+            s2_valid  <= 1'b0;
+            s2_hit    <= 1'b0;
+            s2_addr   <= '0;
+            s2_data   <= '0;
+        end else begin
+            // stage 1: one cycle for the buffer lookup
+            if (ar_fire) begin
+                ar_pend   <= 1'b1;
+                ar_addr_q <= axi_rd_addr;
+            end else begin
+                ar_pend   <= 1'b0;
+            end
+
+            // stage 2: register lookup result, hold until response or dispatch
+            if (ar_pend) begin
+                s2_valid <= 1'b1;
+                s2_hit   <= pb_hit;
+                s2_data  <= pb_data;
+                s2_addr  <= ar_addr_q;
+            end else if (s2_done) begin
+                s2_valid <= 1'b0;
+            end
+        end
+    end
+
+    // Write staging register
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            wr_pend   <= 1'b0;
+            wr_addr_q <= '0;
+            wr_data_q <= '0;
+        end else begin
+            if (wr_fire) begin
+                wr_pend   <= 1'b1;
+                wr_addr_q <= axi_wr_addr;
+                wr_data_q <= axi_wr_data;
+            end else if (wr_go) begin
+                wr_pend   <= 1'b0;
+            end
+        end
+    end
 
     // AXI R / B holding registers
     always_ff @(posedge clk or negedge rst_n) begin
@@ -214,12 +261,11 @@ module top #(
             wr_busy <= 1'b0;
             b_vld   <= 1'b0;
         end else begin
-            // Read
             if (ar_fire) rd_busy <= 1'b1;
 
-            if (ar_fire && pb_hit) begin
+            if (s2_done && s2_hit) begin
                 r_vld  <= 1'b1;
-                r_data <= pb_data;
+                r_data <= s2_data;
             end else if (fsm_resp_valid && !in_flight_is_pref) begin
                 r_vld  <= 1'b1;
                 r_data <= fsm_resp_data;
@@ -230,11 +276,8 @@ module top #(
                 rd_busy <= 1'b0;
             end
 
-            // Write (posted: B returned once the write is accepted)
-            if (wr_fire) begin
-                wr_busy <= 1'b1;
-                b_vld   <= 1'b1;
-            end
+            if (wr_fire) wr_busy <= 1'b1;
+            if (wr_go)   b_vld   <= 1'b1;   // respond only once the write reached the DRAM FSM
 
             if (b_vld && bready) begin
                 b_vld   <= 1'b0;
